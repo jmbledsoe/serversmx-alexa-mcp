@@ -21,8 +21,17 @@ const server = new McpServer({
 
 const allowed = options.allowedTools === undefined ? null : new Set(options.allowedTools);
 const register = server.registerTool.bind(server);
-server.registerTool = (name, config, callback) => {
+server.registerTool = (name, config, tool) => {
   if (allowed && !allowed.has(name)) return;
+  // Save a refreshed Amazon session before answering: Lambda can freeze the
+  // process as soon as the response is out.
+  const callback = async (...args) => {
+    try {
+      return await tool(...args);
+    } finally {
+      await client.flushAuth();
+    }
+  };
   if (!options.audit) return register(name, config, callback);
   return register(name, config, async (...args) => {
     let ok = false;
@@ -487,6 +496,72 @@ server.registerTool(
             text: `Added "${value}" to list.`,
           },
         ],
+      };
+    } catch (err) {
+      return {
+        content: [{ type: 'text', text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ============================================================
+// TOOL: Check Off List Item
+// ============================================================
+server.registerTool(
+  'alexa_complete_list_item',
+  {
+    title: 'Check Off List Item',
+    description:
+      'Check off (mark as completed) one item in an Alexa list. Requires both its itemId and its exact itemName (from alexa_get_list_items); nothing changes if they do not match.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: z.object({
+      listId: z.string().describe('The list ID (use alexa_list_lists to find it)'),
+      itemId: z.string().describe('The itemId from alexa_get_list_items'),
+      itemName: z
+        .string()
+        .describe('The exact itemName, as a safety check against a wrong ID'),
+    }),
+  },
+  async ({ listId, itemId, itemName }) => {
+    try {
+      await client.completeListItem(listId, itemId, itemName);
+      return {
+        content: [{ type: 'text', text: `Checked off "${itemName}".` }],
+      };
+    } catch (err) {
+      return {
+        content: [{ type: 'text', text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ============================================================
+// TOOL: Delete List Item
+// ============================================================
+server.registerTool(
+  'alexa_delete_list_item',
+  {
+    title: 'Delete List Item',
+    description:
+      'Permanently delete one item from an Alexa list. Requires both its itemId and its exact itemName (from alexa_get_list_items); nothing is deleted if they do not match. To mark an item as done, use alexa_complete_list_item instead.',
+    annotations: { destructiveHint: true, idempotentHint: false },
+    inputSchema: z.object({
+      listId: z.string().describe('The list ID (use alexa_list_lists to find it)'),
+      itemId: z.string().describe('The itemId from alexa_get_list_items'),
+      itemName: z
+        .string()
+        .describe('The exact itemName, as a safety check against a wrong ID'),
+    }),
+  },
+  async ({ listId, itemId, itemName }) => {
+    try {
+      await client.deleteListItem(listId, itemId, itemName);
+      return {
+        content: [{ type: 'text', text: `Deleted "${itemName}" from the list.` }],
       };
     } catch (err) {
       return {

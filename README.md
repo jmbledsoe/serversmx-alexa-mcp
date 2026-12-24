@@ -12,9 +12,27 @@
   <a href="https://nodejs.org"><img alt="Node.js >= 18" src="https://img.shields.io/badge/node-%3E%3D18-brightgreen"></a>
   <a href="https://modelcontextprotocol.io"><img alt="MCP" src="https://img.shields.io/badge/MCP-server-6c5ce7"></a>
   <a href="https://github.com/serversmx/alexa-mcp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/serversmx/alexa-mcp?color=00caff"></a>
-  <img alt="23 tools" src="https://img.shields.io/badge/tools-23-00caff">
+  <img alt="25 tools" src="https://img.shields.io/badge/tools-25-00caff">
   <a href="https://github.com/serversmx/alexa-mcp/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/serversmx/alexa-mcp?style=social"></a>
 </p>
+
+---
+
+## This fork
+
+This is a fork of [serversmx/alexa-mcp](https://github.com/serversmx/alexa-mcp), based on v1.3.0. It changes three things so that the server can run on AWS Lambda for a US account:
+
+- **US English.** The login page and the API calls use `en-US` instead of `es-MX`. The marketplace is still `amazon.com`.
+- **Two list tools.** `alexa_complete_list_item` checks off a list item, and `alexa_delete_list_item` deletes one. Both need the item's ID and its exact name, and both report success only after a fresh read of the list shows the change.
+- **Optional session storage in S3.** The server can keep `auth.json` in an S3 object, for hosts with no lasting disk. See [Session in S3](#session-in-s3-aws-lambda). Without the S3 variables, it uses the local file as before.
+
+To pull later changes from the original project:
+
+```bash
+git remote add upstream https://github.com/serversmx/alexa-mcp.git   # once per clone
+git fetch upstream
+git merge upstream/main
+```
 
 ---
 
@@ -51,7 +69,7 @@ Full details in the [changelog](./CHANGELOG.md).
 **1. Clone and install** (Node.js 18 or newer)
 
 ```bash
-git clone https://github.com/serversmx/alexa-mcp.git
+git clone https://github.com/jmbledsoe/alexa-mcp.git
 cd alexa-mcp
 npm install
 ```
@@ -86,16 +104,16 @@ flowchart LR
     G[("auth.json<br/>in ALEXA_MCP_AUTH_DIR")] <-.-> B
 ```
 
-The server runs locally, talks to your MCP client over stdio, and talks to Amazon through [`alexa-remote2`](https://github.com/Apollon77/alexa-remote). Your session cookies live in `auth.json` on your machine and nowhere else.
+The server runs locally, talks to your MCP client over stdio, and talks to Amazon through [`alexa-remote2`](https://github.com/Apollon77/alexa-remote). Your session cookies live in `auth.json` on your machine and nowhere else, unless you turn on [session storage in S3](#session-in-s3-aws-lambda).
 
 ---
 
 ## Tool reference
 
-23 tools, grouped by domain. Tools marked ⚠️ change or delete things, see [Safety checks](#safety-checks).
+25 tools, grouped by domain. Tools marked ⚠️ change or delete things, see [Safety checks](#safety-checks).
 
 <details>
-<summary>All 23 tools at a glance</summary>
+<summary>The 23 upstream tools at a glance</summary>
 <p align="center"><img src="docs/assets/tools.png" alt="tools/list output of alexa-mcp 1.2.0, grouped by domain" width="100%"></p>
 </details>
 
@@ -153,6 +171,8 @@ The server runs locally, talks to your MCP client over stdio, and talks to Amazo
 | `alexa_list_lists` | List shopping, to-do and custom lists |
 | `alexa_get_list_items` | Read the items of a list |
 | `alexa_add_list_item` | Add an item to a list |
+| `alexa_complete_list_item` | Check off one item |
+| ⚠️ `alexa_delete_list_item` | Permanently delete one item |
 
 ### History
 
@@ -162,7 +182,7 @@ The server runs locally, talks to your MCP client over stdio, and talks to Amazo
 
 ### Safety checks
 
-Tools marked ⚠️ change or delete things. Three of them (`alexa_delete_routine`, `alexa_set_device_enabled`, `alexa_delete_smarthome_device`) require **both the ID and the exact name** of the target (take them from `alexa_list_routines` or `alexa_list_smarthome_summary`). If they do not match, nothing is changed. This prevents the model from acting on the wrong item because of a typo or a stale ID.
+Tools marked ⚠️ change or delete things. Four of them (`alexa_delete_routine`, `alexa_set_device_enabled`, `alexa_delete_smarthome_device`, `alexa_delete_list_item`), and `alexa_complete_list_item`, require **both the ID and the exact name** of the target (take them from `alexa_list_routines`, `alexa_list_smarthome_summary` or `alexa_get_list_items`). If they do not match, nothing is changed. This prevents the model from acting on the wrong item because of a typo or a stale ID.
 
 ---
 
@@ -185,7 +205,7 @@ Amazon's Alexa API is private and needs a real browser login (no API keys). `npm
 
 You only need to do this once. `alexa-remote2` refreshes tokens automatically. If you ever see `Authentication failed`, re-run `npm run auth`.
 
-> **Region note:** the helper defaults to `amazon.com` and the Spanish (`es-MX`) locale. If your account lives in another marketplace (`amazon.de`, `amazon.co.uk`, ...), edit `amazonPage` and `acceptLanguage` in `src/auth.js`. PRs to make this configurable are welcome.
+> **Region note:** the helper defaults to `amazon.com` and the US English (`en-US`) locale. If your account lives in another marketplace (`amazon.de`, `amazon.co.uk`, ...), edit `amazonPage`, `acceptLanguage` and `amazonPageProxyLanguage` in `src/auth.js`, and the two language settings in `src/alexa-client.js`. PRs to make this configurable are welcome.
 
 ### Multiple Alexa accounts
 
@@ -287,6 +307,38 @@ Mount the whole directory, not just `auth.json`: token refreshes are written nex
 
 ---
 
+## Session in S3 (AWS Lambda)
+
+Set both variables to keep `auth.json` in S3. Setting only one stops the server from starting.
+
+| Variable | Value |
+|---|---|
+| `ALEXA_MCP_S3_BUCKET` | The bucket name |
+| `ALEXA_MCP_S3_KEY` | The object key, for example `alexa/auth.json` |
+
+How it works:
+
+- **Startup.** On the first tool call, the server copies the object to a local working file. That file is in the system temp folder, or in `ALEXA_MCP_AUTH_DIR` if you set it. If the object is missing or can't be read, the call fails. It never falls back to an older local file.
+- **Refresh.** `alexa-remote2` refreshes the session every 4 days while the process runs, and also at any startup when the session is more than 24 hours old. Each refreshed session is uploaded before the tool call answers, because Lambda can freeze the process after that. A failed upload is logged and tried again on the next tool call.
+- **Encryption.** The upload uses the same encryption as the object it read, including a customer KMS key.
+- **Conflicts.** The upload replaces only the copy that the server read. If someone uploaded a new login in the meantime, the new login stays and the refresh is dropped with a warning.
+
+The server needs `s3:GetObject` and `s3:PutObject` on the object, plus `kms:Decrypt` and `kms:GenerateDataKey` for a customer KMS key. Credentials and region come from the usual AWS settings. This mode needs Node.js 20 or newer. Run one copy of the server at a time, since two copies can refresh the same session.
+
+`npm run auth` ignores these variables and always writes a local file. Log in on a computer with a browser, then upload the file:
+
+```bash
+ALEXA_MCP_AUTH_DIR=~/.alexa-mcp/lambda npm run auth
+aws s3 cp ~/.alexa-mcp/lambda/auth.json s3://YOUR_BUCKET/alexa/auth.json --sse aws:kms
+rm -r ~/.alexa-mcp/lambda
+```
+
+`--sse aws:kms` uses the AWS managed key. Add `--sse-kms-key-id` to use your own key. Don't run a local server on the uploaded login: the two would refresh the same session.
+
+If a tool call fails with "Please open http://127.0.0.1...", Amazon no longer accepts the session. Log in and upload again.
+
+---
+
 ## Optional OAuth listener (claude.ai / ChatGPT)
 
 `node src/http.js` can also serve OAuth on a separate port in the same process,
@@ -344,6 +396,7 @@ header time to 15 seconds, and headers to 16 KiB.
 ## Security
 
 - `.auth-data/` (or your `ALEXA_MCP_AUTH_DIR`) holds your session cookies. Treat it like a password: anyone with that file can control your Alexa account. It is git-ignored; never commit or share it.
+- With [session storage in S3](#session-in-s3-aws-lambda), the same session is also in your bucket. Keep that object private too.
 - The auth file is written with mode `0600` (owner read/write only).
 - The server runs **locally** and talks to Amazon directly. No third-party services are involved.
 - In stdio mode the server opens no network port (only `npm run auth` briefly listens on `localhost:3457`). Remote mode listens on `PORT` and requires the bearer token on every request.
@@ -367,7 +420,7 @@ header time to 15 seconds, and headers to 16 KiB.
 | `Authentication failed` / commands silently fail | Re-run `npm run auth` (with the right `ALEXA_MCP_AUTH_DIR` if you use several accounts) |
 | Commands "succeed" but the device does nothing | Check that the device is online in the official Alexa app |
 | MCP doesn't appear in Claude | Make sure the path in your client config is absolute, then restart the client |
-| Wrong language / region | Edit `amazonPage` and `acceptLanguage` in `src/auth.js`, then re-auth |
+| Wrong language / region | See the region note under [Authentication](#authentication), then re-auth |
 | `EADDRINUSE` on port 3457 during auth | Stop whatever uses port 3457, or change `PROXY_PORT` in `src/auth.js` |
 | Asked to log in again soon after authenticating | Upgrade to v1.1.1 or later. Earlier versions rotated the Amazon token on every start without saving it. The previous registration is kept in `auth.json.prev` |
 | One account works and the other doesn't | Confirm each server entry in your client config has its own `env.ALEXA_MCP_AUTH_DIR` |
@@ -386,10 +439,12 @@ alexa-mcp/
 ├── src/
 │   ├── index.js         # stdio entry point
 │   ├── http.js          # Remote entry point: Streamable HTTP on /mcp with bearer auth
-│   ├── server.js        # createServer(): registers all 23 tools
+│   ├── server.js        # createServer(): registers all 25 tools
 │   ├── alexa-client.js  # Thin wrapper around alexa-remote2
 │   ├── voice-history.js # Time windows and paging for alexa_get_voice_history
 │   ├── routines.js      # ID + name safety check for alexa_delete_routine
+│   ├── lists.js         # ID + name checks for the list-item tools
+│   ├── s3-auth-store.js # Optional auth.json storage in S3
 │   ├── devices.js       # ID + name and group checks for the smart-home device tools
 │   └── auth.js          # Interactive auth flow (run once)
 ├── test/                # Offline tests (node --test)

@@ -6,20 +6,28 @@ import {
   chmodSync,
   renameSync,
   copyFileSync,
+  mkdirSync,
 } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { homedir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { findRoutineToDelete } from './routines.js';
 import { findDeviceToChange, assertNotInGroup, isEnablement } from './devices.js';
+import { findItemToChange, itemListOf, isComplete } from './lists.js';
+import { s3ConfigFrom, S3AuthStore } from './s3-auth-store.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+const s3Config = s3ConfigFrom(process.env);
 
 function resolveAuthDir() {
   const envDir = process.env.ALEXA_MCP_AUTH_DIR;
   if (envDir) {
     return envDir.startsWith('~/') ? join(homedir(), envDir.slice(2)) : envDir;
   }
+  // With S3, the local file is only a working copy. Keep it off the code folder
+  // (read-only on Lambda) and away from the laptop's own login.
+  if (s3Config) return join(tmpdir(), 'alexa-mcp');
   return join(__dirname, '..', '.auth-data');
 }
 
@@ -44,8 +52,9 @@ function isCompleteRegistration(reg) {
 }
 
 export class AlexaClient {
-  constructor() {
+  constructor({ authStore = s3Config && new S3AuthStore(s3Config) } = {}) {
     this.alexa = new Alexa();
+    this.authStore = authStore;
     this.initialized = false;
   }
 
@@ -62,6 +71,7 @@ export class AlexaClient {
   async _initialize() {
     if (this.initialized) return;
 
+    if (this.authStore) await this._pullAuth();
     const savedAuth = this._loadAuth();
     if (!savedAuth) {
       throw new Error(
@@ -112,8 +122,8 @@ export class AlexaClient {
           proxyOwnIp: '127.0.0.1',
           proxyPort: 0,
           amazonPage: savedAuth.amazonPage || 'amazon.com',
-          acceptLanguage: 'es-MX',
-          amazonPageProxyLanguage: 'es_MX',
+          acceptLanguage: 'en-US',
+          amazonPageProxyLanguage: 'en_US',
           useWsMqtt: false,
           cookieRefreshInterval: 4 * 24 * 60 * 60 * 1000, // 4 days
         },
@@ -420,6 +430,45 @@ export class AlexaClient {
     });
   }
 
+  async completeListItem(listId, itemId, expectedName) {
+    const item = findItemToChange(await this.getListItems(listId), itemId, expectedName);
+    if (isComplete(item)) return item;
+    this._enrichCookie();
+    const res = await this._writeListItem('updateListItem', listId, item, {
+      value: item.itemName,
+      completed: true,
+    });
+    await this._confirm(
+      async () =>
+        itemListOf(await this.getListItems(listId)).some(
+          (i) => i.itemId === itemId && isComplete(i)
+        ),
+      `Amazon answered ${JSON.stringify(res)} but "${expectedName}" does not show as checked off. Check it with alexa_get_list_items.`
+    );
+    return item;
+  }
+
+  async deleteListItem(listId, itemId, expectedName) {
+    const item = findItemToChange(await this.getListItems(listId), itemId, expectedName);
+    this._enrichCookie();
+    const res = await this._writeListItem('deleteListItem', listId, item, {});
+    await this._confirm(
+      async () => !itemListOf(await this.getListItems(listId)).some((i) => i.itemId === itemId),
+      `Amazon answered ${JSON.stringify(res)} but "${expectedName}" is not confirmed as gone. Check it with alexa_get_list_items.`
+    );
+    return item;
+  }
+
+  /** Amazon requires the item's current version; alexa-remote2 reports a missing one as an array. */
+  _writeListItem(method, listId, item, options) {
+    return new Promise((resolve, reject) => {
+      this.alexa[method](listId, item.itemId, { version: item.version, ...options }, (err, res) => {
+        if (err) return reject(Array.isArray(err) ? new Error(err.join(' ')) : err);
+        resolve(res);
+      });
+    });
+  }
+
   // --- Group Management ---
 
   _enrichCookie() {
@@ -549,6 +598,23 @@ export class AlexaClient {
 
   // --- Auth helpers ---
 
+  /** Copy auth.json from S3 to the local file. */
+  async _pullAuth() {
+    const body = await this.authStore.pull();
+    if (body === null) {
+      throw new Error(
+        `No auth.json at ${this.authStore.location}. Run "npm run auth" on a computer with a browser, then upload the file there.`
+      );
+    }
+    mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
+    this._writeAuthFile(body);
+  }
+
+  /** Wait until any refreshed auth.json is back in S3. Does nothing without S3. */
+  async flushAuth() {
+    if (this.authStore) await this.authStore.flush();
+  }
+
   _loadAuth() {
     if (!existsSync(AUTH_FILE)) return null;
     try {
@@ -563,17 +629,23 @@ export class AlexaClient {
       // Never let a partial refresh overwrite a working registration.
       return false;
     }
+    const body = JSON.stringify(data, null, 2);
+    if (this.authStore) this.authStore.save(body);
     try {
       if (existsSync(AUTH_FILE)) copyFileSync(AUTH_FILE, `${AUTH_FILE}.prev`);
-      // Write to a temp file and rename, so a crash mid-write cannot leave a
-      // truncated auth.json behind (that also costs a full re-login).
-      const tmp = `${AUTH_FILE}.tmp`;
-      writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, AUTH_FILE);
+      this._writeAuthFile(body);
       return true;
     } catch {
       return false;
     }
+  }
+
+  _writeAuthFile(body) {
+    // Write to a temp file and rename, so a crash mid-write cannot leave a
+    // truncated auth.json behind (that also costs a full re-login).
+    const tmp = `${AUTH_FILE}.tmp`;
+    writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, AUTH_FILE);
   }
 }
