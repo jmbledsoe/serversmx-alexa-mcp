@@ -69,8 +69,8 @@ Full details in the [changelog](./CHANGELOG.md).
 **1. Clone and install** (Node.js 18 or newer)
 
 ```bash
-git clone https://github.com/jmbledsoe/alexa-mcp.git
-cd alexa-mcp
+git clone https://github.com/jmbledsoe/serversmx-alexa-mcp.git
+cd serversmx-alexa-mcp
 npm install
 ```
 
@@ -435,7 +435,7 @@ header time to 15 seconds, and headers to 16 KiB.
 <summary>Show layout</summary>
 
 ```
-alexa-mcp/
+serversmx-alexa-mcp/
 ├── src/
 │   ├── index.js         # stdio entry point
 │   ├── http.js          # Remote entry point: Streamable HTTP on /mcp with bearer auth
